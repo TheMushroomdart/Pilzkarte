@@ -1,7 +1,12 @@
-name: APK bauen
+name: PilzKarte
 
-# Baut die App bei jeder Änderung auf main (z. B. neue PilzKarte.zip oder Claude-Update)
-# und veröffentlicht sie unter „Releases“. Reine Text-Änderungen (*.md) lösen keinen Bau aus.
+# Dieser Ablauf kann zwei Dinge:
+#   App bauen       – läuft von selbst, wenn du eine neue PilzKarte.zip hochlädst (oder von Hand)
+#   Dienste testen  – nur von Hand: prüft, ob alle Karten- und Wetterdienste der App noch antworten
+# Von Hand: Reiter „Actions“ → links „PilzKarte“ → „Run workflow“ → Aufgabe wählen → grüner Knopf.
+# Nichts läuft nach Zeitplan. Reine Textänderungen (*.md) lösen nichts aus.
+#
+# Voraussetzung zum Bauen: das Secret PILZ_SCHLUESSEL (Settings → Secrets and variables → Actions).
 on:
   push:
     branches: [main]
@@ -10,58 +15,226 @@ on:
       - ".github/**"
       - "tools/**"
   workflow_dispatch:
+    inputs:
+      aufgabe:
+        description: "Was soll laufen?"
+        type: choice
+        default: "Dienste testen"
+        options:
+          - "Dienste testen"
+          - "App bauen"
 
-permissions:
-  contents: write
+permissions: {}
 
 concurrency:
-  group: apk-bauen
+  group: pilzkarte
   cancel-in-progress: false
 
-jobs:
-  build:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v5
+env:
+  # Entpackt die zuletzt hochgeladene ZIP über die Projektdateien (auch wenn sie z. B. „PilzKarte (1).zip“ heißt)
+  ENTPACKEN: |
+    neu=""; zeit=0; anzahl=0
+    for f in *.zip; do
+      [ -f "$f" ] || continue
+      anzahl=$((anzahl + 1))
+      t=$(git log -1 --format=%ct -- "$f"); t=${t:-0}
+      if [ "$t" -ge "$zeit" ]; then neu="$f"; zeit="$t"; fi
+    done
+    if [ -n "$neu" ]; then
+      if [ "$anzahl" -gt 1 ]; then echo "::notice title=Mehrere ZIP-Dateien::Verwendet wird die zuletzt hochgeladene: $neu"; fi
+      ziel="$RUNNER_TEMP/zip"; rm -rf "$ziel"; mkdir -p "$ziel"
+      unzip -q -o "$neu" -d "$ziel"
+      # Projektordner in der ZIP suchen – egal, wie er heißt
+      quelle=$(find "$ziel" -maxdepth 3 -type f -path '*/app/build.gradle.kts' | head -1)
+      if [ -z "$quelle" ]; then
+        echo "::error title=Falsche ZIP::In $neu steckt kein PilzKarte-Projekt. Bitte die PilzKarte.zip hochladen, die du von Claude bekommen hast."
+        exit 1
+      fi
+      rm -rf app signatur # alte Dateien entfernen, damit nichts Umbenanntes doppelt liegen bleibt
+      cp -a "$(dirname "$(dirname "$quelle")")/." .
+    fi
+    if [ ! -d app ]; then
+      echo "::error title=Projekt fehlt::Es wurde keine PilzKarte.zip gefunden. Bitte die ZIP (nicht entpackt) in dieses Projekt hochladen."
+      exit 1
+    fi
 
-      - uses: actions/setup-java@v5
+jobs:
+  # ------------------------------------------------------------------ Dienste testen (nur von Hand)
+  testen:
+    name: Dienste testen
+    if: github.event_name == 'workflow_dispatch' && inputs.aufgabe == 'Dienste testen'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Projekt entpacken
+        run: eval "$ENTPACKEN"
+      - name: Alle Karten- und Wetterdienste testen
+        run: node tools/dienste-pruefen.js
+
+  # ------------------------------------------------------------------ Schlüssel eingetragen?
+  # Eigener kleiner Job, damit der Schlüssel nie auf den Rechner gelangt, der die App baut.
+  schluessel:
+    name: Schlüssel vorhanden?
+    if: github.event_name == 'push' || inputs.aufgabe == 'App bauen'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Ist der geheime Schlüssel eingetragen?
+        env:
+          VORHANDEN: ${{ secrets.PILZ_SCHLUESSEL != '' }}
+        run: |
+          if [ "$VORHANDEN" != "true" ]; then
+            echo "::error title=Geheimer Schlüssel fehlt::Bitte zuerst eintragen: Settings → Secrets and variables → Actions → New repository secret. Name: PILZ_SCHLUESSEL, Inhalt: der Text aus deiner Datei PilzKarte-Schluessel-GEHEIM.txt. Danach hier oben rechts „Re-run jobs“ → „Re-run all jobs“ antippen."
+            exit 1
+          fi
+
+  # ------------------------------------------------------------------ App bauen (ohne Schlüssel)
+  bauen:
+    name: App bauen
+    needs: schluessel
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      nummer: ${{ steps.version.outputs.nummer }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Projekt entpacken
+        run: |
+          eval "$ENTPACKEN"
+          if [ ! -f signatur/schluesselwechsel.lineage ]; then
+            echo "::error title=Alte Version::Im Projekt liegt noch Version 4 oder älter. Bitte die neue PilzKarte.zip (Version 5) hochladen – danach startet der Bau von selbst."
+            exit 1
+          fi
+
+      - name: Ist der geheime Schlüssel versehentlich öffentlich geworden?
+        run: |
+          # Auch gelöschte Dateien bleiben im Verlauf öffentlich. Ist der Schlüssel danach erneuert worden,
+          # steht die Kennung der alten Datei als „ersetzt=“ in signatur/schluessel.properties.
+          git log --all --format= --raw --no-abbrev | awk -F'\t' 'tolower($2) ~ /geheim/ {split($1, t, " "); print t[4]}' | sort -u > "$RUNNER_TEMP/geheim.txt"
+          while read -r kennung; do
+            if [ "${kennung#0000000}" != "$kennung" ] || grep -q "^ersetzt=$kennung" signatur/schluessel.properties; then continue; fi
+            echo "::error title=Schlüssel ist öffentlich::Die Datei mit dem geheimen Schlüssel wurde in das öffentliche Projekt hochgeladen (Kennung $kennung). Löschen reicht nicht, weil der Verlauf öffentlich bleibt. Bitte Claude schreiben: „Mein PilzKarte-Schlüssel ist öffentlich geworden“ – du brauchst einen neuen."
+            exit 1
+          done < "$RUNNER_TEMP/geheim.txt"
+
+      - name: Versionsnummer festlegen
+        id: version
+        run: |
+          # Wird ein alter Lauf wiederholt, obwohl es schon eine neuere Version gibt? Dann nichts veröffentlichen.
+          hier=$(git rev-parse HEAD)
+          neuer=$(git tag -l 'v1.0.*' --contains "$hier" | while read -r t; do [ "$(git rev-list -n1 "$t")" = "$hier" ] || echo "$t"; done | sort -V | tail -1)
+          if [ -n "$neuer" ]; then
+            echo "::error title=Alter Lauf::Es gibt schon eine neuere Version ($neuer). Bitte nicht diesen Lauf wiederholen, sondern den obersten in der Liste."
+            exit 1
+          fi
+          hoechste=$(git tag -l 'v1.0.*' | sed 's/^v1\.0\.//' | grep -E '^[0-9]+$' | sort -n | tail -1)
+          nummer=$GITHUB_RUN_NUMBER
+          if [ "${hoechste:-0}" -ge "$nummer" ]; then nummer=$((hoechste + 1)); fi
+          echo "Neue Version: 1.0.$nummer"
+          echo "nummer=$nummer" >> "$GITHUB_OUTPUT"
+          echo "PILZ_VERSION=$nummer" >> "$GITHUB_ENV"
+
+      - name: JavaScript prüfen
+        run: |
+          for f in app/src/main/assets/*.js; do node --check "$f"; done
+
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: "17"
 
-      - uses: gradle/actions/setup-gradle@v5
-        with:
-          gradle-version: "8.9"
-
-      - name: Projekt vorbereiten
-        run: |
-          # Eine hochgeladene PilzKarte.zip hat Vorrang und wird über die Dateien entpackt
-          for f in *.zip; do if [ -f "$f" ]; then unzip -q -o "$f"; fi; done
-          if [ -d PilzKarte/app ]; then cp -a PilzKarte/. . ; rm -rf PilzKarte; fi
-          if [ -d app ]; then echo "PROJEKT=ja" >> "$GITHUB_ENV"; else echo "Noch kein Projekt hochgeladen."; fi
-
-      - name: JavaScript prüfen
-        if: env.PROJEKT == 'ja'
-        run: |
-          for f in app/src/main/assets/*.js; do node --check "$f"; done
-
       - name: APK bauen
-        if: env.PROJEKT == 'ja'
         run: |
-          gradle assembleRelease --no-daemon
-          cp app/build/outputs/apk/release/app-release.apk PilzKarte.apk
+          chmod +x gradlew
+          ./gradlew assembleRelease --no-daemon --console=plain
 
-      - name: Versionshinweise
-        if: env.PROJEKT == 'ja'
+      - name: Paket für die Signatur zusammenstellen
         run: |
-          if [ -f CHANGELOG.md ]; then awk '/^## /{n++} n==1' CHANGELOG.md | head -c 3000 > notes.md; fi
-          if [ ! -s notes.md ]; then echo "Neue Version der PilzKarte." > notes.md; fi
+          mkdir paket
+          cp app/build/outputs/apk/release/app-release-unsigned.apk paket/unsigniert.apk
+          cp signatur/schluesselwechsel.lineage signatur/schluessel.properties paket/
+          # Text der neuen Version: oberster Abschnitt aus CHANGELOG.md
+          if [ -f CHANGELOG.md ]; then awk '/^## /{n++} n==1' CHANGELOG.md > paket/notes.md; fi
+          if [ ! -s paket/notes.md ]; then echo "Neue Version der PilzKarte." > paket/notes.md; fi
 
-      - name: APK veröffentlichen
-        if: env.PROJEKT == 'ja'
-        uses: softprops/action-gh-release@v3
+      - uses: actions/upload-artifact@v7
         with:
-          tag_name: v1.0.${{ github.run_number }}
-          name: PilzKarte 1.0.${{ github.run_number }}
-          body_path: notes.md
-          files: PilzKarte.apk
+          name: paket
+          path: paket
+          retention-days: 1
+          if-no-files-found: error
+
+  # ------------------------------------------------------------------ Signieren und veröffentlichen
+  veroeffentlichen:
+    name: Signieren und veröffentlichen
+    needs: bauen
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: paket
+
+      - name: Mit dem geheimen Schlüssel signieren
+        env:
+          PILZ_SCHLUESSEL: ${{ secrets.PILZ_SCHLUESSEL }}
+        run: |
+          umask 077
+          trap 'rm -f "$RUNNER_TEMP/schluessel.p12"' EXIT
+          soll_laenge=$(sed -n 's/^laenge=//p' schluessel.properties)
+          soll_abdruck=$(sed -n 's/^fingerabdruck=//p' schluessel.properties)
+          s=$(printf '%s' "$PILZ_SCHLUESSEL" | tr -d '[:space:]')
+          unbrauchbar() {
+            echo "::error title=Schlüssel unbrauchbar::Das Secret PILZ_SCHLUESSEL passt nicht (${#s} von $soll_laenge Zeichen). Bitte den Text aus PilzKarte-Schluessel-GEHEIM.txt noch einmal vollständig kopieren (Alles auswählen) und eintragen: Settings → Secrets and variables → Actions → Stift neben PILZ_SCHLUESSEL. Danach hier oben rechts „Re-run jobs“ → „Re-run all jobs“ antippen."
+            exit 1
+          }
+          case "$s" in *:*) ;; *) unbrauchbar ;; esac
+          export PW="${s%%:*}"
+          echo "::add-mask::$PW"
+          printf '%s' "${s#*:}" | base64 -d > "$RUNNER_TEMP/schluessel.p12" 2>/dev/null || unbrauchbar
+          # Lässt sich der Schlüssel öffnen und ist es der richtige?
+          keytool="$JAVA_HOME/bin/keytool"; [ -x "$keytool" ] || keytool=keytool
+          abdruck=$("$keytool" -J-Duser.language=en -list -v -keystore "$RUNNER_TEMP/schluessel.p12" -storetype PKCS12 -storepass:env PW -alias pilzkarte 2>/dev/null \
+            | sed -n 's/.*SHA256: *//p' | head -1 | tr -d ': \r' | tr 'A-F' 'a-f')
+          if [ "$abdruck" != "$soll_abdruck" ]; then unbrauchbar; fi
+          apksigner=$(ls -d "$ANDROID_HOME"/build-tools/*/apksigner | grep -E '/[0-9.]+/apksigner$' | sort -V | tail -1)
+          if ! "$apksigner" sign --ks "$RUNNER_TEMP/schluessel.p12" --ks-type PKCS12 --ks-key-alias pilzkarte --ks-pass env:PW \
+            --lineage schluesselwechsel.lineage --min-sdk-version 28 --rotation-min-sdk-version 28 \
+            --v1-signing-enabled false --v2-signing-enabled false --v3-signing-enabled true --v4-signing-enabled false \
+            --out PilzKarte.apk unsigniert.apk; then
+            echo "::error title=Signieren fehlgeschlagen::Dein Schlüssel ist in Ordnung, aber das Signieren hat nicht geklappt. Bitte die Meldungen aus diesem Schritt an Claude schicken."
+            exit 1
+          fi
+          "$apksigner" verify --min-sdk-version 28 --print-certs PilzKarte.apk > pruefung.txt
+          cat pruefung.txt
+          if ! grep -q "$soll_abdruck" pruefung.txt; then
+            echo "::error title=Falscher Schlüssel::Die App wurde mit einem anderen Schlüssel signiert als erwartet und deshalb nicht veröffentlicht."
+            exit 1
+          fi
+
+      - name: Neue Version veröffentlichen
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NUMMER: ${{ needs.bauen.outputs.nummer }}
+        run: |
+          gh release create "v1.0.$NUMMER" PilzKarte.apk --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "PilzKarte 1.0.$NUMMER" --notes-file notes.md --latest
+          {
+            echo "### ✅ PilzKarte 1.0.$NUMMER ist fertig"
+            echo "In der App: **Mehr → Updates → „Nach neuer Version suchen“** – oder [hier herunterladen]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/latest)."
+          } >> "$GITHUB_STEP_SUMMARY"
